@@ -36,9 +36,31 @@ All the other steps are the **same** whatever you choose. Each section says clea
 **Conventions in this guide**
 
 - Commands run in a terminal on your Mac, from the project folder `devops-fullstack-app/`, unless it says otherwise.
-- Replace values in `<ANGLE_BRACKETS>` with your own, for example `<DOCKERHUB_USER>`.
+- Your own values are already filled in. Anything still in `<ANGLE_BRACKETS>` (for example `<YOUR_EMAIL>`) you replace yourself.
 - The AWS region used is **ap-south-1 (Mumbai)**. You can use any region; just change it everywhere.
 - ⚠️ means "important: read this or something will break".
+
+### Your values (already filled in throughout this guide)
+
+| Item | Value | Secret? |
+|---|---|---|
+| Docker Hub user | `srajesh18` | No |
+| GitHub user / repo | `Rajesh1828` / `devops-fullstack-app` | No |
+| AWS account ID | `332881053981` | No |
+| AWS region | `ap-south-1` | No |
+| EKS cluster name | `devops-app-eks` | No |
+| Docker Hub token, AWS access keys | Keep them in a password manager, in `aws configure` and in GitHub Secrets. **Never** put them in project files or chat | 🔒 Yes |
+
+### What is already done in the project
+
+| Item | Status |
+|---|---|
+| App, Dockerfiles, Docker Compose, tests | ✅ Done |
+| `k8s/base/` + `k8s/overlays/prod/` (Step 2) | ✅ Done (Docker Hub images `docker.io/srajesh18/...`) |
+| `eks/cluster.yaml`, `eks/storageclass.yaml` (Step 2) | ✅ Done |
+| `.github/workflows/cicd.yml` pipeline: GitHub Actions + Docker Hub (Step 8) | ✅ Done |
+| Accounts, cluster, add-ons, GitHub secrets (Steps 1, 3–8) | ⏳ **You do these** |
+| RDS (Step 6.1), AWS-native pipeline (Step 9), monitoring (Steps 10/11) | Optional, later |
 
 <div class="pb"></div>
 
@@ -89,10 +111,14 @@ devops-fullstack-app/
 │   ├── src/                     App.tsx, api.ts
 │   ├── nginx.conf               serves files + forwards /api to backend
 │   └── Dockerfile               build with Node, serve with nginx
-├── k8s/                         Kubernetes files
+├── k8s/
+│   ├── base/                    Kubernetes files (used as-is by minikube)
+│   └── overlays/prod/           production changes for EKS (ALB, Docker Hub images)
+├── eks/                         EKS cluster definition + default StorageClass
 ├── monitoring/                  Prometheus + Grafana config (local)
 ├── scripts/smoke-test.sh        end-to-end test of a running app
-├── .github/workflows/           GitHub Actions pipelines
+├── .github/workflows/cicd.yml   CI/CD pipeline (GitHub Actions → Docker Hub → EKS)
+├── docs/                        this guide
 ├── docker-compose.yml           run everything locally
 ├── docker-compose.monitoring.yml
 └── Makefile                     short commands (make up, make test...)
@@ -200,12 +226,12 @@ minikube start
 minikube addons enable ingress
 minikube addons enable metrics-server
 make k8s-images        # build the images INSIDE minikube
-make k8s-up            # kubectl apply -k k8s
+make k8s-up            # kubectl apply -k k8s/base
 kubectl -n devops-app get pods
 kubectl -n devops-app port-forward svc/frontend 8080:80     # → http://localhost:8080
 ```
 
-### What each Kubernetes file does
+### What each Kubernetes file does (in `k8s/base/`)
 
 | File | Creates | One-line explanation |
 |---|---|---|
@@ -240,7 +266,7 @@ git init
 git add .
 git commit -m "Initial commit"
 # create an EMPTY repo named devops-fullstack-app on github.com, then:
-git remote add origin https://github.com/<GITHUB_USER>/devops-fullstack-app.git
+git remote add origin https://github.com/Rajesh1828/devops-fullstack-app.git
 git branch -M main
 git push -u origin main
 ```
@@ -332,7 +358,7 @@ git push -u origin main
 3. **Create a budget alarm** so you get an email before costs grow:
 
 ```bash
-aws budgets create-budget --account-id <ACCOUNT_ID> \
+aws budgets create-budget --account-id 332881053981 \
   --budget '{"BudgetName":"monthly-20","BudgetLimit":{"Amount":"20","Unit":"USD"},"TimeUnit":"MONTHLY","BudgetType":"COST"}' \
   --notifications-with-subscribers '[{"Notification":{"NotificationType":"ACTUAL","ComparisonOperator":"GREATER_THAN","Threshold":80},"Subscribers":[{"SubscriptionType":"EMAIL","Address":"<YOUR_EMAIL>"}]}]'
 ```
@@ -375,7 +401,9 @@ echo $ACCOUNT_ID
 
 ## Step 2: Prepare the project for production
 
-Your project works locally. Production needs a **few extra files**. Here's what to add and why.
+Your project works locally. Production needs a **few extra files**.
+
+✅ **All of Step 2 is already done in this project.** Read it to understand what each file does and why. You don't need to create anything.
 
 ### 2.1 Reorganize `k8s/` into `base` + `overlays`
 
@@ -383,12 +411,7 @@ Your project works locally. Production needs a **few extra files**. Here's what 
 
 ⚠️ Kustomize doesn't allow an overlay *inside* the folder it builds on (it reports a "cycle detected" error). That's why the base files move into their own folder.
 
-```bash
-mkdir -p k8s/base k8s/overlays/prod
-git mv k8s/*.yaml k8s/base/
-```
-
-Then update 2 lines in the `Makefile` so local Kubernetes still works:
+This was done by moving the 7 files from `k8s/` into `k8s/base/` (their content didn't change). Two lines in the `Makefile` were updated so local Kubernetes still works:
 ```makefile
 k8s-up:          ## Deploy to current kube context
 	kubectl apply -k k8s/base
@@ -409,7 +432,7 @@ k8s/
     └── prod-rds/                 ← EKS with AWS RDS (Step 6, optional)
 ```
 
-### 2.2 Create the production overlay
+### 2.2 The production overlay (`k8s/overlays/prod/`)
 
 **File: `k8s/overlays/prod/kustomization.yaml`**
 ```yaml
@@ -421,18 +444,16 @@ patches:
   - path: ingress-alb.yaml         # use the AWS load balancer
   - path: service-healthchecks.yaml
   - path: service-monitoring.yaml  # labels/port names for Prometheus
-images:                            # the pipeline changes these lines on every deploy
+images:                            # the pipeline changes newTag on every deploy
   - name: devops-backend
-    newName: <REGISTRY>/devops-backend
+    newName: docker.io/srajesh18/devops-backend
     newTag: v1
   - name: devops-frontend
-    newName: <REGISTRY>/devops-frontend
+    newName: docker.io/srajesh18/devops-frontend
     newTag: v1
 ```
 
-`<REGISTRY>` is:
-- **ECR:** `<ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com`
-- **Docker Hub:** `docker.io/<DOCKERHUB_USER>`
+To switch to **ECR** later, change both `newName` lines to `332881053981.dkr.ecr.ap-south-1.amazonaws.com/devops-backend` (and `.../devops-frontend`).
 
 **File: `k8s/overlays/prod/ingress-alb.yaml`** (replaces the nginx Ingress with an AWS Application Load Balancer)
 ```yaml
@@ -546,23 +567,18 @@ parameters:
   type: gp3
 ```
 
-### 2.4 Summary: files to add
+### 2.4 Summary: production files
 
-| File | Purpose | Needed for |
+| File | Purpose | Status |
 |---|---|---|
-| `k8s/base/*` | Your existing K8s files, moved | Everything |
-| `k8s/overlays/prod/*` (4 files) | EKS differences | Everything |
-| `eks/cluster.yaml` | Cluster definition | Everything |
-| `eks/storageclass.yaml` | Default disk type | Everything |
-| `.github/workflows/cicd.yml` | Pipeline | Option A pipeline (Step 8) |
-| `buildspec-build.yml`, `buildspec-deploy.yml` | Pipeline | Option B pipeline (Step 9) |
-| `k8s/overlays/prod-rds/*` | Use RDS | Only if you choose RDS (Step 6) |
-| `monitoring/k8s/*` | ServiceMonitor, alert rules | Only for open-source monitoring (Step 11) |
-
-Commit them:
-```bash
-git add . && git commit -m "Add production files for EKS" && git push
-```
+| `k8s/base/*` | Your existing K8s files, moved | ✅ In the project |
+| `k8s/overlays/prod/*` (4 files) | EKS differences | ✅ In the project |
+| `eks/cluster.yaml` | Cluster definition | ✅ In the project |
+| `eks/storageclass.yaml` | Default disk type | ✅ In the project |
+| `.github/workflows/cicd.yml` | Pipeline, Option A (Step 8) | ✅ In the project (Docker Hub version) |
+| `buildspec-build.yml`, `buildspec-deploy.yml` | Pipeline, Option B (Step 9) | Add only if you choose Option B |
+| `k8s/overlays/prod-rds/*` | Use RDS (Step 6.1) | Add only if you choose RDS |
+| `monitoring/k8s/*` | ServiceMonitor, alert rules (Step 11) | Add only for open-source monitoring |
 
 <div class="pb"></div>
 
@@ -614,8 +630,8 @@ aws ecr describe-image-scan-findings --repository-name devops-backend --image-id
 3. Push by hand:
 
 ```bash
-export REGISTRY=docker.io/<DOCKERHUB_USER>
-docker login -u <DOCKERHUB_USER>          # paste the token as the password
+export REGISTRY=docker.io/srajesh18
+docker login -u srajesh18          # paste the token as the password
 
 docker build --platform linux/amd64 -t $REGISTRY/devops-backend:v1  ./backend
 docker build --platform linux/amd64 -t $REGISTRY/devops-frontend:v1 ./frontend
@@ -630,7 +646,7 @@ docker push $REGISTRY/devops-frontend:v1
 kubectl create namespace devops-app
 kubectl -n devops-app create secret docker-registry dockerhub-creds \
   --docker-server=https://index.docker.io/v1/ \
-  --docker-username=<DOCKERHUB_USER> --docker-password=<TOKEN>
+  --docker-username=srajesh18 --docker-password=<TOKEN>
 # make every pod in the namespace use it:
 kubectl -n devops-app patch serviceaccount default \
   -p '{"imagePullSecrets":[{"name":"dockerhub-creds"}]}'
@@ -640,7 +656,7 @@ kubectl -n devops-app patch serviceaccount default \
 
 ### Use the right images in the overlay
 
-Edit `k8s/overlays/prod/kustomization.yaml` and set `newName` to `<REGISTRY>/devops-backend` and `<REGISTRY>/devops-frontend`, with `newTag: v1`.
+`k8s/overlays/prod/kustomization.yaml` already points to `docker.io/srajesh18/devops-backend` and `devops-frontend` with `newTag: v1`. It only needs changing if you switch to ECR.
 
 <div class="pb"></div>
 
@@ -889,10 +905,10 @@ patches:
   - path: delete-postgres.yaml      # NEW
 images:
   - name: devops-backend
-    newName: <REGISTRY>/devops-backend
+    newName: docker.io/srajesh18/devops-backend
     newTag: v2                      # the image WITH the RDS certificate
   - name: devops-frontend
-    newName: <REGISTRY>/devops-frontend
+    newName: docker.io/srajesh18/devops-frontend
     newTag: v1
 ```
 
@@ -973,7 +989,7 @@ cat > gha-trust.json <<EOF
     "Action": "sts:AssumeRoleWithWebIdentity",
     "Condition": {
       "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
-      "StringLike":   { "token.actions.githubusercontent.com:sub": "repo:<GITHUB_USER>/devops-fullstack-app:*" }
+      "StringLike":   { "token.actions.githubusercontent.com:sub": "repo:Rajesh1828/devops-fullstack-app:*" }
     } }] }
 EOF
 aws iam create-role --role-name github-actions-deploy --assume-role-policy-document file://gha-trust.json
@@ -1003,16 +1019,16 @@ Repo → **Settings → Secrets and variables → Actions**:
 
 | Name | Type | Value | Needed for |
 |---|---|---|---|
-| `AWS_ROLE_ARN` | Secret | `arn:aws:iam::<ACCOUNT_ID>:role/github-actions-deploy` | Always (deploy) |
-| `DOCKERHUB_USERNAME` | Secret | your Docker Hub user | Docker Hub option |
-| `DOCKERHUB_TOKEN` | Secret | Docker Hub access token | Docker Hub option (also useful with ECR, for pull limits) |
+| `AWS_ROLE_ARN` | Secret | `arn:aws:iam::332881053981:role/github-actions-deploy` | Always (deploy) |
+| `DOCKERHUB_USERNAME` | Secret | `srajesh18` | Always (this project uses Docker Hub) |
+| `DOCKERHUB_TOKEN` | Secret | Docker Hub access token | Always (this project uses Docker Hub) |
 
 Repo → **Settings → Environments → New environment** `production` → enable **Required reviewers** → add yourself.
 **Why:** the `deploy` job waits until you click **Approve** in GitHub. This gives you a manual gate before production.
 
 ### 8.4 The workflow file
 
-Replace `.github/workflows/ci.yml` with **`.github/workflows/cicd.yml`** (this version uses ECR; the Docker Hub changes are in 8.5):
+✅ **Already in the project:** `.github/workflows/cicd.yml` (Docker Hub version). The ECR changes are in 8.5.
 
 ```yaml
 name: CI/CD
@@ -1025,12 +1041,12 @@ on:
 env:
   AWS_REGION: ap-south-1
   CLUSTER_NAME: devops-app-eks
-  REGISTRY: <ACCOUNT_ID>.dkr.ecr.ap-south-1.amazonaws.com
+  REGISTRY: docker.io/srajesh18
   OVERLAY: k8s/overlays/prod
 
 permissions:
   contents: read
-  id-token: write          # required for AWS OIDC login
+  id-token: write          # required for AWS OIDC login (deploy job)
 
 jobs:
   test:
@@ -1065,11 +1081,10 @@ jobs:
         service: [backend, frontend]
     steps:
       - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: docker/login-action@v3
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-      - uses: aws-actions/amazon-ecr-login@v2
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
@@ -1078,7 +1093,7 @@ jobs:
           tags: ${{ env.REGISTRY }}/devops-${{ matrix.service }}:${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
-      - name: Security scan (fail on CRITICAL)
+      - name: Security scan (fail on CRITICAL with a fix available)
         uses: aquasecurity/trivy-action@master
         with:
           image-ref: ${{ env.REGISTRY }}/devops-${{ matrix.service }}:${{ github.sha }}
@@ -1101,7 +1116,7 @@ jobs:
         run: |
           curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
           sudo mv kustomize /usr/local/bin/
-      - name: Set image tags
+      - name: Use the images just built
         working-directory: ${{ env.OVERLAY }}
         run: |
           kustomize edit set image devops-backend=$REGISTRY/devops-backend:${{ github.sha }}
@@ -1121,6 +1136,7 @@ jobs:
 | Part | Why |
 |---|---|
 | `id-token: write` | Lets the workflow ask GitHub for an OIDC token to log in to AWS |
+| `docker/login-action` | Logs in to Docker Hub with the token from GitHub Secrets |
 | Tag = `github.sha` | Every image is tied to an **exact commit**. Rollback = deploy an older SHA |
 | `cache-from/to: type=gha` | Reuses Docker layers between runs, so builds are faster |
 | Trivy `exit-code: "1"` | **Blocks** images with critical vulnerabilities that have a fix available |
@@ -1129,18 +1145,24 @@ jobs:
 | `rollout status` | Waits until the new pods are **ready**. If they don't become ready, the job **fails** |
 | Smoke test on the ALB | Proves the real production URL works after the deploy |
 
-### 8.5 Docker Hub instead of ECR: the changes
+### 8.5 ECR instead of Docker Hub: the changes (optional)
 
-1. `env:` → `REGISTRY: docker.io/<DOCKERHUB_USER>`
-2. In `build-push`, **replace** the 2 AWS steps (`configure-aws-credentials` + `amazon-ecr-login`) with:
+1. Create the ECR repositories (Step 3, Option A).
+2. `env:` → `REGISTRY: 332881053981.dkr.ecr.ap-south-1.amazonaws.com`
+3. In `build-push`, **replace** the `docker/login-action` step with these 2 steps:
 ```yaml
-      - uses: docker/login-action@v3
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
 ```
-3. The `deploy` job stays the same. It still needs AWS to reach EKS.
-4. The IAM role doesn't need `AmazonEC2ContainerRegistryPowerUser`.
+4. Give the IAM role push permission:
+```bash
+aws iam attach-role-policy --role-name github-actions-deploy \
+  --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPowerUser
+```
+5. Change both `newName` lines in `k8s/overlays/prod/kustomization.yaml` to the ECR address.
 
 ### 8.6 Run it
 
@@ -1259,14 +1281,14 @@ phases:
 | `secrets-manager:` | Reads the Docker Hub login from AWS Secrets Manager, never stored in the file |
 | `KUBECTL_VERSION` | kubectl should be within 1 minor version of the cluster |
 
-**Docker Hub instead of ECR:** in both files, set `REGISTRY=docker.io/<DOCKERHUB_USER>` and remove the `aws ecr get-login-password` line.
+**Docker Hub instead of ECR:** in both files, set `REGISTRY=docker.io/srajesh18` and remove the `aws ecr get-login-password` line.
 
 **Not using Docker Hub at all?** Delete the `secrets-manager:` block and the `docker login -u` line from `buildspec-build.yml`. Otherwise the build fails because it can't find the secret.
 
 Store the Docker Hub login in Secrets Manager:
 ```bash
 aws secretsmanager create-secret --name dockerhub \
-  --secret-string '{"username":"<DOCKERHUB_USER>","token":"<DOCKERHUB_TOKEN>"}'
+  --secret-string '{"username":"srajesh18","token":"<DOCKERHUB_TOKEN>"}'
 ```
 
 Commit:
@@ -1634,7 +1656,7 @@ kubectl -n devops-app rollout history deploy/backend
 # fastest: go back to the previous version
 kubectl -n devops-app rollout undo deploy/backend
 # or deploy a specific older commit's image
-kubectl -n devops-app set image deploy/backend backend=<REGISTRY>/devops-backend:<OLD_SHA>
+kubectl -n devops-app set image deploy/backend backend=docker.io/srajesh18/devops-backend:<OLD_SHA>
 ```
 ⚠️ The next pipeline run deploys the newest commit again. For a permanent fix, use `git revert` and push.
 
@@ -1811,13 +1833,13 @@ PART 1  (free, on your Mac)
 
 PART 2  (AWS, costs money)
   1  AWS account: MFA, admin user, budget, aws configure
-  2  Add files: k8s/base + k8s/overlays/prod, eks/cluster.yaml, eks/storageclass.yaml
+  2  Production files: k8s/base + k8s/overlays/prod, eks/*.yaml   ✅ already in the project
   3  Registry:  ECR (create repos)  or  Docker Hub (token, public repos)
   4  eksctl create cluster -f eks/cluster.yaml
   5  StorageClass, metrics-server, AWS Load Balancer Controller
   6  Database: in-cluster (default)  or  RDS + Secrets Manager + External Secrets
   7  kubectl apply -k k8s/overlays/prod → get ALB address → smoke test
-  8  Pipeline A: GitHub Actions (OIDC role + access entry + cicd.yml)
+  8  Pipeline A: GitHub Actions (OIDC role + access entry + secrets; cicd.yml ✅ already in the project)
   9  Pipeline B: CodePipeline + 2 CodeBuild projects + buildspecs
  10  Monitoring A: CloudWatch add-on + alarms
  11  Monitoring B: kube-prometheus-stack + ServiceMonitor + rules + Loki
